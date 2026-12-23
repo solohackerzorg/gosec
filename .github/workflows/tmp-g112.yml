@@ -94,7 +94,7 @@ jobs:
           '''
           s2 = re.sub(r'func \(r \*slowloris\) timeoutAssignedLater\(.*?^}\n', lambda m: new_effective, s, count=1, flags=re.S|re.M)
           assert s2 != s; s = s2
-          rep('if !containsReadHeaderTimeout(node, ctx) && !r.timeoutAssignedLater(node, ctx) {', 'if !r.hasEffectiveTimeout(node, ctx) {'); rep('ok = true' + chr(10) + '}' + chr(10) + 'if !ok {' + chr(10) + 'return len(fields) > 0' + chr(10) + '}' + chr(10), '}' + chr(10))
+          rep('if !containsReadHeaderTimeout(node, ctx) && !r.timeoutAssignedLater(node, ctx) {', 'if !r.hasEffectiveTimeout(node, ctx) {'); rep('ok = true }' + chr(10) + 'if !ok {' + chr(10) + 'return len(fields) > 0' + chr(10) + '}' + chr(10), '}' + chr(10))
           p.write_text(s)
           p = pathlib.Path('testutils/g112_samples.go')
           s = p.read_text().rstrip()
