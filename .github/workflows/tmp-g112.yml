@@ -51,7 +51,7 @@ jobs:
           continue
           }
           ident, ok := kv.Key.(*ast.Ident)
-          if ok && isTimeoutField(ident.Name) && !disablesTimeout(kv.Value, ctx) {
+          if ok && isReadTimeoutField(ident.Name) && !disablesTimeout(kv.Value, ctx) {
           fields[ident.Name] = true
           }
           }
@@ -71,7 +71,7 @@ jobs:
           // timeout again after zeroing it restores the protection.
           func (r *slowloris) hasEffectiveTimeout(node *ast.CompositeLit, ctx *gosec.Context) bool {
           fields := literalTimeoutFields(node, ctx)
-          state, ok := r.files[ctx.FileSet.Position(node.Pos()).Filename]
+          state, ok := ctx.PassedValues[r.ID()].(*slowlorisFileState)
           if !ok {
           return len(fields) > 0
           }
