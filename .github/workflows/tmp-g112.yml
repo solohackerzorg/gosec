@@ -71,7 +71,7 @@ jobs:
           // timeout again after zeroing it restores the protection.
           func (r *slowloris) hasEffectiveTimeout(node *ast.CompositeLit, ctx *gosec.Context) bool {
           fields := literalTimeoutFields(node, ctx)
-          state, ok := ctx.PassedValues[r.ID()].(*slowlorisFileState)                               if !ok {                               state = newSlowlorisFileState(ctx)                               ctx.PassedValues[r.ID()] = state                               ok = true                               }
+          state, ok := ctx.PassedValues[r.ID()].(*slowlorisFileState); if !ok { state = newSlowlorisFileState(ctx); ctx.PassedValues[r.ID()] = state; ok = true }
           if !ok {
           return len(fields) > 0
           }
