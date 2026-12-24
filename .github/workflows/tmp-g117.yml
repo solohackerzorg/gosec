@@ -1,0 +1,222 @@
+name: tmp-g117
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: securego/gosec
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Apply G117 nested secret fix
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('rules/secret_serialization.go')
+          s = p.read_text()
+          def rep(old, new):
+              global s
+              assert old in s, old[:80]
+              s = s.replace(old, new, 1)
+          rep('\t"sync"\n', '')
+          rep('type secretSerialization struct {\n\tissue.MetaData\n\tpattern *regexp.Regexp\n\tcache   sync.Map\n}', 'type secretSerialization struct {\n\tissue.MetaData\n\tpattern *regexp.Regexp\n}')
+          rep('type typeAnalysisCacheKey struct {\n\ttyp    types.Type\n\ttagKey string\n}\n\n', '')
+          rep('match := r.findSensitiveFieldForType(typ, format.tagKey)', 'match := r.findSensitiveFieldForType(typ, format)')
+          rep('''\tcase *types.Map:\n\t\treturn elementNamedType(t.Elem())\n\t}\n\treturn nil\n}''', '''\tcase *types.Map:\n\t\treturn elementNamedType(t.Elem())\n\tcase *types.Alias:\n\t\treturn elementNamedType(t.Rhs())\n\t}\n\treturn nil\n}''')
+          start = s.index('func (r *secretSerialization) findSensitiveFieldForType')
+          end = s.index('func serializedNameFromTag')
+          new_block = r'''
+          // findSensitiveFieldForType reports the first secret-like field that
+          // would be serialized for typ, recursing into nested and embedded
+          // structs so that e.g. Config{Credentials Credentials} is flagged for
+          // Credentials.Password and not only for top-level fields.
+          func (r *secretSerialization) findSensitiveFieldForType(typ types.Type, format formatSpec) sensitiveFieldMatch {
+              return r.findSensitiveField(typ, format, make(map[types.Type]struct{}), "", "")
+          }
+          
+          func (r *secretSerialization) findSensitiveField(typ types.Type, format formatSpec, visiting map[types.Type]struct{}, fieldPath, keyPath string) sensitiveFieldMatch {
+              if typ == nil {
+                  return sensitiveFieldMatch{}
+              }
+              // A nested type with a custom marshaler for this format controls
+              // its own output (e.g. redacting the secret), so do not look inside
+              // it. encoding/json also honours encoding.TextMarshaler.
+              switch typ.(type) {
+              case *types.Named, *types.Alias:
+                  if typeImplementsMarshaler(typ, format.marshalerMethod) || typeImplementsMarshaler(typ, format.extraMarshalerMethod) {
+                      return sensitiveFieldMatch{}
+                  }
+                  if format.tagKey == "json" && typeImplementsMarshaler(typ, "MarshalText") {
+                      return sensitiveFieldMatch{}
+                  }
+              }
+              // Guard against self-referential types (type Node struct { Next *Node }).
+              // Entries are removed on return so the same type appearing in sibling
+              // fields is still examined for each of them.
+              if _, seen := visiting[typ]; seen {
+                  return sensitiveFieldMatch{}
+              }
+              visiting[typ] = struct{}{}
+              defer delete(visiting, typ)
+              switch t := typ.(type) {
+              case *types.Named:
+                  return r.findSensitiveField(t.Underlying(), format, visiting, fieldPath, keyPath)
+              case *types.Alias:
+                  return r.findSensitiveField(t.Rhs(), format, visiting, fieldPath, keyPath)
+              case *types.Pointer:
+                  return r.findSensitiveField(t.Elem(), format, visiting, fieldPath, keyPath)
+              case *types.Slice:
+                  return r.findSensitiveField(t.Elem(), format, visiting, fieldPath, keyPath)
+              case *types.Array:
+                  return r.findSensitiveField(t.Elem(), format, visiting, fieldPath, keyPath)
+              case *types.Map:
+                  if match := r.findSensitiveField(t.Key(), format, visiting, fieldPath, keyPath); match.found {
+                      return match
+                  }
+                  return r.findSensitiveField(t.Elem(), format, visiting, fieldPath, keyPath)
+              case *types.Interface:
+                  for i := 0; i < t.NumEmbeddeds(); i++ {
+                      if match := r.findSensitiveField(t.EmbeddedType(i), format, visiting, fieldPath, keyPath); match.found {
+                          return match
+                      }
+                  }
+              case *types.Struct:
+                  return r.findSensitiveSerializedField(t, format, visiting, fieldPath, keyPath)
+              }
+              return sensitiveFieldMatch{}
+          }
+          
+          func joinFieldPath(prefix, name string) string {
+              if prefix == "" {
+                  return name
+              }
+              return prefix + "." + name
+          }
+          
+          func hasExplicitTagName(tag, tagKey string) bool {
+              value := reflect.StructTag(tag).Get(tagKey)
+              if value == "" || value == "-" {
+                  return false
+              }
+              return strings.Split(value, ",")[0] != ""
+          }
+          
+          func (r *secretSerialization) findSensitiveSerializedField(st *types.Struct, format formatSpec, visiting map[types.Type]struct{}, fieldPath, keyPath string) sensitiveFieldMatch {
+              if st == nil {
+                  return sensitiveFieldMatch{}
+              }
+              for i := 0; i < st.NumFields(); i++ {
+                  field := st.Field(i)
+                  if field == nil || field.Name() == "_" {
+                      continue
+                  }
+                  // Unexported fields are not serialized, except that the exported
+                  // fields of an embedded unexported struct type are promoted.
+                  if !field.Exported() && !field.Embedded() {
+                      continue
+                  }
+                  effectiveKey, omitted := serializedNameFromTag(field.Name(), st.Tag(i), format.tagKey)
+                  if omitted {
+                      // e.g. json:"-" on a nested struct hides its whole subtree.
+                      continue
+                  }
+                  childFieldPath := joinFieldPath(fieldPath, field.Name())
+                  childKeyPath := joinFieldPath(keyPath, effectiveKey)
+                  if field.Embedded() && !hasExplicitTagName(st.Tag(i), format.tagKey) {
+                      // Embedded fields are promoted: their keys are not nested
+                      // under the embedded type name in the serialized output.
+                      childKeyPath = keyPath
+                  }
+                  if field.Exported() && isSecretCandidateType(field.Type()) &&
+                      (gosec.RegexMatchWithCache(r.pattern, field.Name()) || gosec.RegexMatchWithCache(r.pattern, effectiveKey)) {
+                      return sensitiveFieldMatch{fieldName: childFieldPath, serializedKey: childKeyPath, found: true}
+                  }
+                  if match := r.findSensitiveField(field.Type(), format, visiting, childFieldPath, childKeyPath); match.found {
+                      return match
+                  }
+              }
+              return sensitiveFieldMatch{}
+          }
+          
+          func isSecretCandidateType(typ types.Type) bool {
+              switch t := typ.(type) {
+              case *types.Named:
+                  return isSecretCandidateType(t.Underlying())
+              case *types.Alias:
+                  return isSecretCandidateType(t.Rhs())
+              case *types.Basic:
+                  return t.Kind() == types.String
+              case *types.Pointer:
+                  return isSecretCandidateType(t.Elem())
+              case *types.Map:
+                  return isSecretCandidateType(t.Elem())
+              case *types.Slice:
+                  if elemBasic, ok := t.Elem().(*types.Basic); ok && elemBasic.Kind() == types.Uint8 {
+                      return true
+                  }
+                  return isSecretCandidateType(t.Elem())
+              case *types.Array:
+                  if elemBasic, ok := t.Elem().(*types.Basic); ok && elemBasic.Kind() == types.Uint8 {
+                      return true
+                  }
+                  return isSecretCandidateType(t.Elem())
+              }
+              return false
+          }
+          
+          '''
+          s = s[:start] + new_block.lstrip('\n') + s[end:]
+          p.write_text(s)
+          
+          samples = [
+          ('Positive: nested struct field', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Username string; Password string }\ntype Config struct { Credentials Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: nested struct pointer field', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Credentials *Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: deeply nested struct field', 1, '''package main\nimport "encoding/json"\ntype Inner struct { APIKey string }\ntype Middle struct { Inner Inner }\ntype Config struct { Middle Middle }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: embedded struct', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: embedded struct pointer', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { *Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: embedded unexported struct with exported secret field', 1, '''package main\nimport "encoding/json"\ntype credentials struct { Password string }\ntype Config struct { credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: slice of nested structs field', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Accounts []Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: map of nested structs field', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Accounts map[string]Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: nested field through type alias', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype CredentialsAlias = Credentials\ntype Config struct { Credentials CredentialsAlias }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: marshaled value through type alias', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Credentials Credentials }\ntype ConfigAlias = Config\nfunc main() { _, _ = json.Marshal(ConfigAlias{}) }'''),
+          ('Positive: nested struct field in YAML', 1, '''package main\nimport "go.yaml.in/yaml/v3"\ntype Credentials struct { Password string }\ntype Config struct { Credentials Credentials }\nfunc main() { _, _ = yaml.Marshal(Config{}) }'''),
+          ('Negative: nested secret field omitted with json dash', 0, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string §json:"-"§ }\ntype Config struct { Credentials Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Negative: nested struct omitted with json dash', 0, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Config struct { Credentials Credentials §json:"-"§ }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Negative: nested type with custom MarshalJSON', 0, '''package main\nimport "encoding/json"\ntype Credentials struct { Username string; Password string }\nfunc (c Credentials) MarshalJSON() ([]byte, error) { return json.Marshal(struct{ Username string }{Username: c.Username}) }\ntype Config struct { Credentials Credentials }\nfunc main() { _, _ = json.Marshal(Config{}) }'''),
+          ('Positive: self-referential struct with nested secret', 1, '''package main\nimport "encoding/json"\ntype Credentials struct { Password string }\ntype Node struct { Next *Node; Credentials Credentials }\nfunc main() { _, _ = json.Marshal(Node{}) }'''),
+          ('Negative: self-referential struct without secret terminates', 0, '''package main\nimport "encoding/json"\ntype Node struct { Next *Node; Name string }\nfunc main() { _, _ = json.Marshal(Node{}) }'''),
+          ]
+          assert len(samples) == 16
+          def entry(comment, errors, code):
+              code = re.sub(r'§(.*?)§', lambda m: '` + "`' + m.group(1).replace('"', '\\"') + '`" + `', code)
+              body = '\n'.join(code.split('\\n'))
+              return '\t// ' + comment + '\n\t{[]string{`\n' + body + '\n`}, ' + str(errors) + ', gosec.NewConfig()},\n\n'
+          q = pathlib.Path('testutils/g117_samples.go')
+          t = q.read_text().rstrip()
+          assert t.endswith('}')
+          t = t[:-1].rstrip() + '\n\n' + ''.join(entry(*x) for x in samples) + '}\n'
+          q.write_text(t)
+          print('applied')
+          PY
+      - name: Format, vet and run focused G117 spec
+        run: |
+          gofmt -w rules/secret_serialization.go testutils/g117_samples.go
+          go vet ./rules/ ./testutils/
+          go test ./rules/ -count=1 -args -ginkgo.focus='exported struct fields that may contain secrets'
+          git diff --stat
+      - name: Commit and push branch
+        run: |
+          git config user.name solohackerzorg
+          git config user.email solohackerzorg@users.noreply.github.com
+          git checkout -b fix/g117-nested-secret
+          git add rules/secret_serialization.go testutils/g117_samples.go
+          git commit -m 'fix(G117): detect secrets in nested and embedded structs'
+          git push --force https://x-access-token:${{ github.token }}@github.com/solohackerzorg/gosec.git HEAD:fix/g117-nested-secret
