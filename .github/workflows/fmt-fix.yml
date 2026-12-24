@@ -1,0 +1,35 @@
+name: fmt-fix
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+      - run: |
+          set -eux
+          git remote add upstream https://github.com/securego/gosec.git
+          git fetch upstream master
+          git fetch origin fix/g407-xcrypto-nonce fix/g112-timeout-zeroed
+          fix() {
+            branch="$1"
+            git checkout -B "$branch" "origin/$branch"
+            git config user.name "$(git log -1 --format=%an)"
+            git config user.email "$(git log -1 --format=%ae)"
+            git rebase upstream/master
+            files=$(git diff --name-only upstream/master...HEAD -- '*.go')
+            echo "$files"
+            gofmt -w $files
+            git diff --stat
+            if ! git diff --quiet; then git add -A && git commit --amend --no-edit; fi
+            git log --oneline upstream/master..HEAD
+            git push --force origin HEAD:"$branch"
+          }
+          fix fix/g407-xcrypto-nonce
+          fix fix/g112-timeout-zeroed
