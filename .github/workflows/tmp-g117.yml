@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27.5"
       - name: Apply G117 nested secret fix
         run: |
           python3 - <<'PY'
