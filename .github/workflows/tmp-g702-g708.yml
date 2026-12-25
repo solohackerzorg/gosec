@@ -1,0 +1,170 @@
+name: tmp-g702-g708
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  g702:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Apply G702, test and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/securego/gosec.git
+          git fetch upstream master
+          git checkout -B fix/g702-execabs upstream/master
+          python3 <<'PY'
+          import pathlib
+          p = pathlib.Path('analyzers/commandinjection.go')
+          s = p.read_text()
+          old = '\t\t{Package: "os/exec", Method: "CommandContext", CheckArgs: []int{1, 2}},\n'
+          assert s.count(old) == 1, 'commandinjection anchor'
+          new = old + '\t\t// golang.org/x/sys/execabs is a drop-in replacement for os/exec.\n\t\t{Package: "golang.org/x/sys/execabs", Method: "Command"},\n\t\t{Package: "golang.org/x/sys/execabs", Method: "CommandContext", CheckArgs: []int{1, 2}},\n'
+          p.write_text(s.replace(old, new))
+          p = pathlib.Path('testutils/g702_samples.go')
+          s = p.read_text()
+          assert 'execabs' not in s
+          samples = """\t{[]string{`
+          package main
+
+          import (
+          \t"net/http"
+          \t"golang.org/x/sys/execabs"
+          )
+
+          func execabsTaintedArg(r *http.Request) {
+          \tfilename := r.URL.Query().Get("file")
+          \texecabs.Command("cat", filename).Run()
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          package main
+
+          import (
+          \t"net/http"
+          \t"golang.org/x/sys/execabs"
+          )
+
+          func execabsTaintedName(r *http.Request) {
+          \tbin := r.URL.Query().Get("bin")
+          \texecabs.CommandContext(r.Context(), bin, "--version").Run()
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          package main
+
+          import (
+          \t"net/http"
+          \t"golang.org/x/sys/execabs"
+          )
+
+          func execabsContextSafe(r *http.Request) {
+          \t// Safe - ctx carries no argv; command and args are constants
+          \texecabs.CommandContext(r.Context(), "git", "rev-parse", "--show-toplevel").Run()
+          }
+          `}, 0, gosec.NewConfig()},
+          """
+          assert s.rstrip().endswith('}')
+          s = s.rstrip()
+          s = s[:s.rfind('}')] + samples + '}\n'
+          p.write_text(s)
+          PY
+          gofmt -w analyzers/commandinjection.go testutils/g702_samples.go
+          git diff --check
+          git diff
+          go test ./analyzers/ -count=1
+          git add analyzers/commandinjection.go testutils/g702_samples.go
+          git commit -m "fix(G702): check golang.org/x/sys/execabs Command and CommandContext"
+          git push -f origin HEAD:refs/heads/fix/g702-execabs
+  g708:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Apply G708, test and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/securego/gosec.git
+          git fetch upstream master
+          git checkout -B fix/g708-html-template-parse upstream/master
+          python3 <<'PY'
+          import pathlib, re
+          p = pathlib.Path('analyzers/ssti.go')
+          s = p.read_text()
+          s = s.replace('// vulnerabilities via text/template.', '// vulnerabilities via text/template and html/template.', 1)
+          assert 'html/template' in s
+          lines = s.splitlines(True)
+          out = []
+          inserted = False
+          for line in lines:
+              out.append(line)
+              if not inserted and '"text/template"' in line and '"Parse"' in line:
+                  indent = line[:len(line)-len(line.lstrip())]
+                  out.append(indent + '// html/template auto-escaping protects rendered data, not the\n')
+                  out.append(indent + '// template text itself: a user-controlled template can still\n')
+                  out.append(indent + '// invoke methods and functions available to the template.\n')
+                  out.append(indent + '{Package: "html/template", Receiver: "Template", Method: "Parse", Pointer: true, CheckArgs: []int{1}},\n')
+                  inserted = True
+          assert inserted, 'ssti Parse anchor'
+          p.write_text(''.join(out))
+          p = pathlib.Path('analyzers/analyzerslist.go')
+          s = p.read_text()
+          old = 'Description: "Server-side template injection via text/template",'
+          assert s.count(old) == 1, 'analyzerslist anchor'
+          p.write_text(s.replace(old, 'Description: "Server-side template injection via text/template and html/template",'))
+          p = pathlib.Path('RULES.md')
+          s = p.read_text()
+          old = 'G708 \u2014 Server-side template injection via `text/template`'
+          if old not in s:
+              old = [l for l in s.splitlines() if l.startswith('- G708')][0]
+              new = old.replace('`text/template`', '`text/template` and `html/template`')
+              assert new != old
+              s = s.replace(old, new, 1)
+          else:
+              s = s.replace(old, 'G708 \u2014 Server-side template injection via `text/template` and `html/template`', 1)
+          p.write_text(s)
+          p = pathlib.Path('testutils/g708_samples.go')
+          s = p.read_text()
+          s = s.replace('Server-side template injection via text/template', 'Server-side template injection via text/template and html/template', 1)
+          s = s.replace('// Negative: html/template is safe (auto-escapes) \u2014 should NOT trigger', '// Negative: html/template Execute is safe for rendered data (auto-escapes) \u2014 should NOT trigger', 1)
+          samples = """\t// Positive: user input flows into html/template Template.Parse; auto-escaping\n\t// protects rendered data, not user-controlled template text\n\t{[]string{`
+          package main
+
+          import (
+          \t"html/template"
+          \t"net/http"
+          )
+
+          func htmlTemplateParse(r *http.Request) {
+          \tuserTmpl := r.URL.Query().Get("tmpl")
+          \tt, _ := template.New("page").Parse(userTmpl)
+          \t_ = t
+          }
+          `}, 1, gosec.NewConfig()},
+          """
+          assert s.rstrip().endswith('}')
+          s = s.rstrip()
+          s = s[:s.rfind('}')] + samples + '}\n'
+          p.write_text(s)
+          PY
+          gofmt -w analyzers/ssti.go analyzers/analyzerslist.go testutils/g708_samples.go
+          git diff --check
+          git diff
+          go test ./analyzers/ -count=1
+          git add analyzers/ssti.go analyzers/analyzerslist.go RULES.md testutils/g708_samples.go
+          git commit -m "fix(G708): check html/template Parse for user-controlled template text"
+          git push -f origin HEAD:refs/heads/fix/g708-html-template-parse
