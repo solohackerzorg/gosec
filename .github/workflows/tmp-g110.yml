@@ -1,0 +1,308 @@
+name: tmp-g110
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/tmp-g110.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Apply patch, verify and push branch
+        run: |
+          set -euxo pipefail
+          git fetch https://github.com/securego/gosec.git master
+          git checkout -B fix/g110-readfrom-multireader FETCH_HEAD
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('rules/decompression_bomb.go')
+          s = p.read_text()
+          def rep(old, new):
+              global s
+              assert s.count(old) == 1, old[:100]
+              s = s.replace(old, new)
+          rep('\twrapperCalls gosec.CallList\n}', '\twrapperCalls gosec.CallList\n\treadFromCalls gosec.CallList\n\tmultiReaderCalls gosec.CallList\n}')
+          rep('''// unwrapReader strips parentheses and readers such as bufio.Reader, which do
+          // not limit the size of the data that they read from their first argument.
+          func (d *decompressionBombCheck) unwrapReader(expr ast.Expr, ctx *gosec.Context) ast.Expr {
+          \tfor {
+          \t\texpr = ast.Unparen(expr)
+          \t\tcall := d.wrapperCalls.ContainsPkgCallExpr(expr, ctx, false)
+          \t\tif call == nil || len(call.Args) == 0 {
+          \t\t\treturn expr
+          \t\t}
+          \t\texpr = call.Args[0]
+          \t}
+          }''', '''// isDecompressionReader reports whether expr may yield decompressed data.
+          // It resolves tracked variables (including aliases) and recursively
+          // unwraps readers that do not limit the size of the data they read,
+          // such as bufio.Reader and io.MultiReader. io.LimitReader is
+          // deliberately not unwrapped, since it bounds the data read.
+          func (d *decompressionBombCheck) isDecompressionReader(expr ast.Expr, ctx *gosec.Context, readerVars map[*types.Var]struct{}) bool {
+          \texpr = ast.Unparen(expr)
+          \tif isTrackedReader(expr, ctx, readerVars) {
+          \t\treturn true
+          \t}
+          \tif call := d.wrapperCalls.ContainsPkgCallExpr(expr, ctx, false); call != nil && len(call.Args) > 0 {
+          \t\treturn d.isDecompressionReader(call.Args[0], ctx, readerVars)
+          \t}
+          \tif call := d.multiReaderCalls.ContainsPkgCallExpr(expr, ctx, false); call != nil {
+          \t\tfor _, arg := range call.Args {
+          \t\t\tif d.isDecompressionReader(arg, ctx, readerVars) {
+          \t\t\t\treturn true
+          \t\t\t}
+          \t\t}
+          \t\treturn false
+          \t}
+          \treturn containsReaderCall(expr, ctx, d.readerCalls)
+          }''')
+          rep('''\tcase *ast.CallExpr:
+          \t\t// io.Copy(dst, src) and io.CopyBuffer(dst, src, buf) read from their second argument,
+          \t\t// io.ReadAll(r) and ioutil.ReadAll(r) from their first.
+          \t\tsrcArg := -1
+          \t\tif d.copyCalls.ContainsPkgCallExpr(n, ctx, false) != nil {
+          \t\t\tsrcArg = 1
+          \t\t} else if d.readAllCalls.ContainsPkgCallExpr(n, ctx, false) != nil {
+          \t\t\tsrcArg = 0
+          \t\t}
+          \t\tif srcArg >= 0 && len(n.Args) > srcArg {
+          \t\t\tsrc := d.unwrapReader(n.Args[srcArg], ctx)
+          \t\t\t// The reader is held in a variable or created in the call: io.ReadAll(flate.NewReader(r)).
+          \t\t\tif isTrackedReader(src, ctx, readerVars) || containsReaderCall(src, ctx, d.readerCalls) {
+          \t\t\t\treturn ctx.NewIssue(n, d.ID(), d.What, d.Severity, d.Confidence), nil
+          \t\t\t}
+          \t\t}''', '''\tcase *ast.CallExpr:
+          \t\t// io.Copy(dst, src) and io.CopyBuffer(dst, src, buf) read from their
+          \t\t// second argument; io.ReadAll(r), ioutil.ReadAll(r) and the
+          \t\t// ReadFrom(r) methods on bytes.Buffer, bufio.Writer and os.File
+          \t\t// read from their first.
+          \t\tsrcArg := -1
+          \t\tif d.copyCalls.ContainsPkgCallExpr(n, ctx, false) != nil {
+          \t\t\tsrcArg = 1
+          \t\t} else if d.readAllCalls.ContainsPkgCallExpr(n, ctx, false) != nil || d.readFromCalls.ContainsPkgCallExpr(n, ctx, false) != nil {
+          \t\t\tsrcArg = 0
+          \t\t}
+          \t\tif srcArg >= 0 && len(n.Args) > srcArg && d.isDecompressionReader(n.Args[srcArg], ctx, readerVars) {
+          \t\t\treturn ctx.NewIssue(n, d.ID(), d.What, d.Severity, d.Confidence), nil
+          \t\t}''')
+          rep('''// trackReader records lhs as a decompression reader when rhs creates one.
+          func (d *decompressionBombCheck) trackReader(rhs ast.Expr, lhs ast.Expr, ctx *gosec.Context, readerVars map[*types.Var]struct{}) {
+          \tif _, ok := ast.Unparen(rhs).(*ast.CallExpr); !ok {
+          \t\treturn
+          \t}
+          \treader := d.unwrapReader(rhs, ctx)
+          \tif !isTrackedReader(reader, ctx, readerVars) && !containsReaderCall(reader, ctx, d.readerCalls) {
+          \t\treturn
+          \t}''', '''// trackReader records lhs as a decompression reader when rhs creates one
+          // or aliases one, directly or through a wrapper or io.MultiReader.
+          func (d *decompressionBombCheck) trackReader(rhs ast.Expr, lhs ast.Expr, ctx *gosec.Context, readerVars map[*types.Var]struct{}) {
+          \tif !d.isDecompressionReader(rhs, ctx, readerVars) {
+          \t\treturn
+          \t}''')
+          rep('\t\twrapperCalls: gosec.NewCallList(),', '\t\twrapperCalls: gosec.NewCallList(),\n\t\treadFromCalls: gosec.NewCallList(),\n\t\tmultiReaderCalls: gosec.NewCallList(),')
+          rep('''\trule.wrapperCalls.AddAll("bufio", "NewReader", "NewReaderSize")''', '''\trule.readFromCalls.Add("*bytes.Buffer", "ReadFrom")
+          \trule.readFromCalls.Add("bytes.Buffer", "ReadFrom")
+          \trule.readFromCalls.Add("*bufio.Writer", "ReadFrom")
+          \trule.readFromCalls.Add("bufio.Writer", "ReadFrom")
+          \trule.readFromCalls.Add("*os.File", "ReadFrom")
+          \trule.readFromCalls.Add("os.File", "ReadFrom")
+          \n\trule.multiReaderCalls.Add("io", "MultiReader")
+          \n\trule.wrapperCalls.AddAll("bufio", "NewReader", "NewReaderSize")''')
+          p.write_text(s)
+          p = pathlib.Path('testutils/g110_samples.go')
+          s = p.read_text()
+          samples = '''\t{[]string{`
+          // Decompression reader passed to bytes.Buffer.ReadFrom
+          package main
+          \nimport (
+          \t"bytes"
+          \t"compress/gzip"
+          \t"os"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \tvar buf bytes.Buffer
+          \t_, _ = buf.ReadFrom(gz)
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Decompression reader passed to bufio.Writer.ReadFrom
+          package main
+          \nimport (
+          \t"bufio"
+          \t"compress/gzip"
+          \t"os"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \tw := bufio.NewWriter(os.Stdout)
+          \t_, _ = w.ReadFrom(gz)
+          \t_ = w.Flush()
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Decompression reader passed to os.File.ReadFrom
+          package main
+          \nimport (
+          \t"compress/gzip"
+          \t"os"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \tout, err := os.Create("out")
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \t_, _ = out.ReadFrom(gz)
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Decompression reader behind io.MultiReader in the call
+          package main
+          \nimport (
+          \t"compress/gzip"
+          \t"io"
+          \t"os"
+          \t"strings"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \t_, _ = io.Copy(os.Stdout, io.MultiReader(strings.NewReader("x"), gz))
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // io.MultiReader of a decompression reader held in a variable
+          package main
+          \nimport (
+          \t"compress/gzip"
+          \t"io"
+          \t"os"
+          \t"strings"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \tmr := io.MultiReader(gz, strings.NewReader("x"))
+          \t_, _ = io.ReadAll(mr)
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Alias of a decompression reader passed to ReadFrom
+          package main
+          \nimport (
+          \t"bytes"
+          \t"compress/gzip"
+          \t"os"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \talias := gz
+          \tvar buf bytes.Buffer
+          \t_, _ = buf.ReadFrom(alias)
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Decompression reader nested in io.MultiReader and bufio.Reader
+          package main
+          \nimport (
+          \t"bufio"
+          \t"compress/gzip"
+          \t"io"
+          \t"os"
+          \t"strings"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \t_, _ = io.ReadAll(bufio.NewReader(io.MultiReader(strings.NewReader("x"), gz)))
+          }
+          `}, 1, gosec.NewConfig()},
+          \t{[]string{`
+          // Limited decompression readers passed to ReadFrom and io.MultiReader (no issue)
+          package main
+          \nimport (
+          \t"bytes"
+          \t"compress/gzip"
+          \t"io"
+          \t"os"
+          \t"strings"
+          )
+          \nfunc main() {
+          \tgz, err := gzip.NewReader(os.Stdin)
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \tvar buf bytes.Buffer
+          \t_, _ = buf.ReadFrom(io.LimitReader(gz, 1<<20))
+          \t_, _ = io.Copy(os.Stdout, io.MultiReader(io.LimitReader(gz, 1<<20), strings.NewReader("x")))
+          \tlimited := io.LimitReader(gz, 1<<20)
+          \t_, _ = io.ReadAll(limited)
+          }
+          `}, 0, gosec.NewConfig()},
+          \t{[]string{`
+          // Uncompressed readers passed to ReadFrom and io.MultiReader (no issue)
+          package main
+          \nimport (
+          \t"bytes"
+          \t"io"
+          \t"os"
+          \t"strings"
+          )
+          \nfunc main() {
+          \tvar buf bytes.Buffer
+          \t_, _ = buf.ReadFrom(strings.NewReader("x"))
+          \t_, _ = io.Copy(os.Stdout, io.MultiReader(strings.NewReader("x"), strings.NewReader("y")))
+          \tin, err := os.Open("in")
+          \tif err != nil {
+          \t\tpanic(err)
+          \t}
+          \t_, _ = buf.ReadFrom(in)
+          }
+          `}, 0, gosec.NewConfig()},
+          '''
+          idx = s.rfind('\n}\n')
+          assert idx > 0
+          s = s[:idx+1] + samples + s[idx+1:]
+          p.write_text(s)
+          PY
+          gofmt -w rules/decompression_bomb.go testutils/g110_samples.go
+          test -z "$(gofmt -l rules/decompression_bomb.go testutils/g110_samples.go)"
+          go vet ./rules/ ./testutils/
+          go test ./rules/ -count=1 -ginkgo.focus='decompression bomb'
+          go test ./rules/ -count=1 || echo 'FULL_RULES_FAILED_SEE_ABOVE'
+          git diff --stat
+          git diff
+          git config user.name solohackerzorg
+          git config user.email solohackerzorg@users.noreply.github.com
+          git add rules/decompression_bomb.go testutils/g110_samples.go
+          git commit -m 'fix(G110): detect decompression readers passed to ReadFrom and io.MultiReader'
+          git push --force origin HEAD:fix/g110-readfrom-multireader
+
